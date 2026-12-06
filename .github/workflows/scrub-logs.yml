@@ -1,0 +1,32 @@
+# Defence in depth: once a build run finishes, delete its logs. The run, its PASS/FAIL and
+# its conclusion stay visible; the step output (already only one line) is gone.
+# A run cannot delete its own logs while it is still running, hence this second workflow.
+name: scrub-logs
+
+on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  scrub:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: delete the build run's logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          # The logs archive can take a moment to exist after completion; retry briefly.
+          for i in 1 2 3 4 5 6; do
+            if gh api -X DELETE "repos/$REPO/actions/runs/$RUN_ID/logs" >/dev/null 2>&1; then
+              echo "logs deleted"; exit 0
+            fi
+            sleep 10
+          done
+          echo "could not delete logs"; exit 1

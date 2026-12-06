@@ -1,0 +1,94 @@
+# Builds a PRIVATE repo's commit on GitHub's free public-repo runners without leaking it.
+#
+# Nothing a build prints reaches this public log: scripts/run.sh sends every byte to a file,
+# encrypts it to the owner's public key (keys/log-recipient.pem) and puts it in a private S3
+# bucket. This log gets one line: PASS or FAIL and the exit code. scrub-logs.yml then deletes
+# the run's logs as well.
+#
+# Triggered only by workflow_dispatch from an allowed account (vars.PB_ALLOWED_ACTORS, a JSON
+# list). No pull_request, no pull_request_target: a fork can never run anything here.
+# No Actions artifacts or caches; the only cache is the private S3 cache run.sh scopes per project (sccache, and pb_cache_*).
+# Opt-in per run: secrets (a project's signing bundle) and debug_minutes (an SSH session for the owner's keys). A run that
+# asks for neither behaves as before.
+name: build
+run-name: build ${{ inputs.project }} ${{ inputs.os }}${{ inputs.release && ' release' || '' }}${{ inputs.mode && format(' {0}', inputs.mode) || '' }}${{ inputs.secrets && ' secrets' || '' }}${{ inputs.debug_minutes > 0 && ' debug' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "Project alias (A-Z, 0-9, _): selects secret PB_<ALIAS>_SOURCES"
+        required: true
+        type: string
+      ref:
+        description: "Full 40-char commit SHA in the private source repo"
+        required: true
+        type: string
+      os:
+        description: "Runner"
+        required: true
+        type: choice
+        options: [macos-15, macos-26, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm, windows-2025, windows-11-arm]
+      release:
+        description: "Release build: the recipe gets PB_RELEASE=1 and builds what ships (its shipping profile)"
+        required: false
+        type: boolean
+        default: false
+      mode:
+        description: "Recipe mode (a-z, 0-9, -; empty for the default build): the recipe gets PB_MODE=<mode>"
+        required: false
+        type: string
+        default: ""
+      secrets:
+        description: "Secrets run: unpack secret PB_<ALIAS>_SECRETS for the recipe (PB_SECRETS=<folder>, plus the env file's variables) and let it sign"
+        required: false
+        type: boolean
+        default: false
+      debug_minutes:
+        description: "Debug session: after the recipe, keep an SSH session open for this many minutes (0-120; 0 for none) for the keys in keys/debug-authorized_keys"
+        required: false
+        type: number
+        default: 0
+
+permissions:
+  contents: read
+  id-token: write   # OIDC -> short-lived AWS role that can only PutObject into the log bucket
+
+# A release build has its own group: a CI dispatch queued behind it must not cancel it while it waits. The commit is in
+# the group too, so each commit has its own slot: a third quick dispatch no longer replaces the pending second.
+concurrency:
+  group: build-${{ inputs.project }}-${{ inputs.ref }}-${{ inputs.os }}${{ inputs.release && '-release' || '' }}${{ inputs.mode && format('-{0}', inputs.mode) || '' }}${{ inputs.secrets && '-secrets' || '' }}${{ inputs.debug_minutes > 0 && '-debug' || '' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build
+    if: contains(fromJSON(vars.PB_ALLOWED_ACTORS || '[]'), github.actor)
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: ${{ inputs.debug_minutes > 0 && 300 || 150 }}   # 150 as before; a debug run adds room for its session (up to 120)
+    steps:
+      # Our own repo only (the wrapper and the public key). Never the private source.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: build (output goes to the private log)
+        shell: bash
+        # Inputs are read from $GITHUB_EVENT_PATH, not env, so the step header shows nothing.
+        env:
+          PB_SOURCES: ${{ secrets[format('PB_{0}_SOURCES', inputs.project)] }}
+          # Only a secrets run reads the project's bundle; any other run gets an empty value.
+          PB_SECRETS_BUNDLE: ${{ inputs.secrets && secrets[format('PB_{0}_SECRETS', inputs.project)] || '' }}
+          PB_AWS_ROLE_ARN: ${{ secrets.PB_AWS_ROLE_ARN }}
+          PB_S3_BUCKET: ${{ secrets.PB_S3_BUCKET }}
+          PB_S3_REGION: ${{ secrets.PB_S3_REGION }}
+          # The compile cache's Backblaze B2 key, one per project and limited to its prefix (run.sh hands the recipe the
+          # key's values as S3 settings, never these names). A release or secrets run gets only the trusted key, any
+          # other run only the plain one.
+          PB_B2_CACHE: ${{ !(inputs.release || inputs.secrets) && secrets[format('PB_{0}_B2', inputs.project)] || '' }}
+          PB_B2_TRUSTED: ${{ (inputs.release || inputs.secrets) && secrets[format('PB_{0}_B2T', inputs.project)] || '' }}
+          PB_B2_BUCKET: ${{ secrets.PB_B2_BUCKET }}
+          # A key for the whole cache bucket, read only by run.sh's speedtest mode.
+          PB_B2_KEY_ID: ${{ secrets.PB_B2_KEY_ID }}
+          PB_B2_APP_KEY: ${{ secrets.PB_B2_APP_KEY }}
+        run: bash scripts/run.sh
