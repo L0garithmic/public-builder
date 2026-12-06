@@ -272,7 +272,7 @@ speedtest() (
   awk -v s="$s" -v e="$e" 'BEGIN{printf "SPEED s5cmd process start: %.0f ms\n", (e-s)*100}'
   rm -rf s3a b2a b2b
 )
-SKIP_RECIPE=
+SKIP_RECIPE=; TIMED_OUT=
 if [ "$CODE" = 0 ] && [ "$MODE" = speedtest ]; then
   echo "== speed test (no recipe)"; speedtest; SKIP_RECIPE=1
 fi
@@ -288,11 +288,46 @@ if [ "$CODE" = 0 ] && [ -z "$SKIP_RECIPE" ]; then
     echo "== recipe $RECIPE${RELEASE_ENV[@]+ (${RELEASE_ENV[*]})}"
     # The recipe never sees the deploy keys' secret, the store's names or the OIDC request token; it gets only the
     # cache-scoped credentials above.
-    ( cd "$SRC" && env "${SCRUB[@]}" \
+    # The recipe's time limit works the same on every runner OS (Linux, macOS, Windows x64 and ARM; perl's alarm does not
+    # on Windows, where a blocked recipe ran until GitHub cancelled the job at 150 minutes and left no log). The recipe
+    # runs in the background and this shell watches the clock; when the limit passes the recipe's whole process tree is
+    # ended, the exit code is 124, and everything below (the sealed log and outputs, the public line) still runs. The
+    # limit is 7800 s, or the project's .public-builder/config.json "recipe_timeout_seconds": a number, or an object
+    # keyed by mode ("" for the default build); never over 7800 and never under 10.
+    RLIMIT=$(py -c 'import json,sys
+d=7800
+try:
+    v=json.load(open(sys.argv[1])).get("recipe_timeout_seconds",d)
+    if isinstance(v,dict): v=v.get(sys.argv[2],d)
+    v=int(v)
+except Exception: v=d
+print(min(d,max(10,v)))' "$SRC/.public-builder/config.json" "$MODE" 2>/dev/null)
+    [[ "$RLIMIT" =~ ^[0-9]+$ ]] || RLIMIT=7800
+    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) RWIN=1 ;; *) RWIN= ;; esac
+    [ -n "$RWIN" ] || set -m          # unix: the recipe leads its own process group, so one kill reaches its tree
+    ( cd "$SRC" && exec env "${SCRUB[@]}" \
         ${CACHE_ENV[@]+"${CACHE_ENV[@]}"} ${RELEASE_ENV[@]+"${RELEASE_ENV[@]}"} "${LIB_ENV[@]}" \
         ${SECRET_ENV[@]+"${SECRET_ENV[@]}"} \
-        perl -e 'alarm shift; exec @ARGV' 7800 bash "$RECIPE" ) </dev/null
-    CODE=$?
+        bash "$RECIPE" ) </dev/null &
+    RPID=$!
+    [ -n "$RWIN" ] || set +m
+    TIMED_OUT=; RSTART=$SECONDS
+    while kill -0 "$RPID" 2>/dev/null; do
+      if [ $((SECONDS - RSTART)) -ge "$RLIMIT" ]; then
+        TIMED_OUT=1; echo "== recipe TIMED OUT after ${RLIMIT}s: ending its process tree"
+        if [ -n "$RWIN" ]; then
+          WP=$(cat "/proc/$RPID/winpid" 2>/dev/null)
+          [ -z "$WP" ] || taskkill //F //T //PID "$WP" 2>&1
+          kill -9 "$RPID" 2>/dev/null
+        else
+          kill -TERM -- "-$RPID" 2>/dev/null; sleep 3; kill -KILL -- "-$RPID" 2>/dev/null; kill -9 "$RPID" 2>/dev/null
+        fi
+        break
+      fi
+      sleep 1
+    done
+    wait "$RPID" 2>/dev/null; CODE=$?
+    [ -z "$TIMED_OUT" ] || CODE=124
     echo "== recipe exit $CODE"
   fi
 fi
@@ -447,5 +482,5 @@ rm -rf "$WORK"
 if [ "$CODE" = 0 ] && [ "$SHIPPED" = ok ]; then RESULT=PASS; else RESULT=FAIL; fi
 [ "$SHIPPED" = ok ] || [ "$CODE" != 0 ] || CODE=70
 if [ "$SHIPPED" = ok ]; then STORE=stored; else STORE="NOT-stored ship=$SHIP_ERR"; fi
-say "$RESULT exit=$CODE log=$STORE t=${T}s"
+say "$RESULT exit=$CODE${TIMED_OUT:+ timeout=${RLIMIT}s} log=$STORE t=${T}s"
 exit "$CODE"
