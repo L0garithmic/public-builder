@@ -63,6 +63,9 @@ concurrency:
 jobs:
   build:
     name: build
+    # One GitHub environment per project alias holds that project's secrets (they do not count toward the repository's 100).
+    # Its deployment branch policy allows main only: this job's OIDC subject carries no branch.
+    environment: ${{ inputs.project }}
     if: contains(fromJSON(vars.PB_ALLOWED_ACTORS || '[]'), github.actor)
     runs-on: ${{ inputs.os }}
     timeout-minutes: ${{ inputs.debug_minutes > 0 && 300 || 150 }}   # 150 as before; a debug run adds room for its session (up to 120)
