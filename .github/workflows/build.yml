@@ -64,6 +64,11 @@ jobs:
   build:
     name: build
     if: contains(fromJSON(vars.PB_ALLOWED_ACTORS || '[]'), github.actor)
+    # One GitHub environment per project alias holds that project's secrets (PB_<ALIAS>_SOURCES, _SECRETS, _B2, _B2T): an
+    # environment's secrets do not count toward the repository's 100-secret cap. A secret not in the environment (a
+    # project not moved yet, and the shared PB_AWS_ROLE_ARN, PB_S3_*, PB_B2_*) is read from the repository as before.
+    # The job's OIDC subject becomes repo:<owner>/public-builder:environment:<alias>; the AWS role trusts that form.
+    environment: ${{ inputs.project }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: ${{ inputs.debug_minutes > 0 && 300 || 150 }}   # 150 as before; a debug run adds room for its session (up to 120)
     steps:
