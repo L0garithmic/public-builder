@@ -15,7 +15,7 @@
 # hash) make a stale cache a plain miss.
 #
 # Retention (pb_cache_save): after an upload, the copies of that name (objects <name>/* in the run's own prefix) are
-# pruned: all but the newest 2 are deleted, and the second-newest too when it is over 7 days old, so the newest copy
+# pruned: all but the newest 2 are deleted (never one under an hour old, so runs side by side keep each other's), and the second-newest too when it is over 7 days old, so the newest copy
 # lives until the bucket's own lifecycle removes it (14 days on the live Backblaze bucket since 2026-12-05; a delete through Backblaze's S3 API hides the file and the lifecycle removes it a day later, so keys without deleteFiles prune too). Each name has its own sub-prefix (<name>/), so caches named cargo and cargo-registry never share a pool. A key that cannot
 # delete is said once and the build goes on.
 
@@ -77,7 +77,9 @@ _pb_cache_prune() {
   # Newest first (ISO timestamps sort as text).
   while IFS= read -r line; do
     n=$((n+1)); k="${line#* }"; t="${line%% *}"
-    if [ "$n" -ge 3 ] && [ "$k" != "$mine" ]; then del+=("$k")
+    if [ "$n" -ge 3 ] && [ "$k" != "$mine" ]; then
+      # never a copy under an hour old: runs side by side (copies, planes) each save theirs and would prune each other's
+      if ! { age="$(_pb_epoch "$t")" && [ $(( $(date -u +%s) - age )) -lt 3600 ]; }; then del+=("$k"); fi
     elif [ "$n" = 2 ]; then second_key="$k" second_t="$t"; fi
   done < <(printf '%s\n' "${keys[@]}" | sort -r)
   if [ -n "$second_key" ] && [ "$second_key" != "$mine" ]; then
