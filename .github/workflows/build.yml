@@ -39,6 +39,11 @@ on:
         required: false
         type: string
         default: ""
+      inputs:
+        description: "Named settings for the recipe: empty, or key=value;key=value (keys sorted, a-z0-9_; values A-Za-z0-9._,:/-): the recipe gets PB_INPUTS and one PB_IN_<KEY> per pair"
+        required: false
+        type: string
+        default: ""
       secrets:
         description: "Secrets run: unpack secret PB_<ALIAS>_SECRETS for the recipe (PB_SECRETS=<folder>, plus the env file's variables) and let it sign"
         required: false
@@ -57,7 +62,7 @@ permissions:
 # A release build has its own group: a CI dispatch queued behind it must not cancel it while it waits. The commit is in
 # the group too, so each commit has its own slot: a third quick dispatch no longer replaces the pending second.
 concurrency:
-  group: build-${{ inputs.project }}-${{ inputs.ref }}-${{ inputs.os }}${{ inputs.release && '-release' || '' }}${{ inputs.mode && format('-{0}', inputs.mode) || '' }}${{ inputs.secrets && '-secrets' || '' }}${{ inputs.debug_minutes > 0 && '-debug' || '' }}
+  group: build-${{ inputs.project }}-${{ inputs.ref }}-${{ inputs.os }}${{ inputs.release && '-release' || '' }}${{ inputs.mode && format('-{0}', inputs.mode) || '' }}${{ inputs.secrets && '-secrets' || '' }}${{ inputs.debug_minutes > 0 && '-debug' || '' }}${{ inputs.inputs && format('-{0}', inputs.inputs) || '' }}
   cancel-in-progress: false
 
 jobs:

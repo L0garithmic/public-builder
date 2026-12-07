@@ -13,6 +13,11 @@ A dispatch with `release` on hands the project's recipe `PB_RELEASE=1`: it build
 instead of its faster CI build. A dispatch with a `mode` (a-z, 0-9, `-`) hands the recipe `PB_MODE=<mode>`: a
 project's own extra job, such as a long test, chosen by the recipe; the run's title ends in the mode. Without one the
 recipe runs its default build, exactly as before.
+A dispatch with `inputs` (empty, or `key=value;key=value`: keys sorted, each `^[a-z][a-z0-9_]{0,23}$`, each value
+`^[A-Za-z0-9._,:/-]{1,128}$`, at most 10 pairs, 900 characters in all) hands the recipe `PB_INPUTS=<the string>` and one
+`PB_IN_<KEY>=<value>` per pair (which plane, which screens, which locales). `run.sh` re-checks the rules and fails a bad value
+with exit 5 without printing it; the pairs are in the private log's header. They are part of the concurrency group, so runs
+that differ only in `inputs` do not replace each other, and not in the run title.
 
 Opt-in options (a run that asks for none behaves exactly as above):
 * `secrets` on: the project's secret `PB_<ALIAS>_SECRETS` (base64 of a `.tar.gz` of one folder, at most 48 KB; set it

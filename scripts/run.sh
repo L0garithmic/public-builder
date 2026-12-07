@@ -2,7 +2,7 @@
 # One build of a private commit. Every byte of output goes to a file that is sealed to the owner's key and stored in
 # private S3; the public log gets one line: PASS|FAIL exit=N log=stored|NOT-stored [ship=<stage>] t=<seconds>.
 #
-# Inputs:  $GITHUB_EVENT_PATH (project, ref, os, release, mode, secrets, debug_minutes); PB_SOURCES; PB_SECRETS_BUNDLE (a
+# Inputs:  $GITHUB_EVENT_PATH (project, ref, os, release, mode, inputs, secrets, debug_minutes); PB_SOURCES; PB_SECRETS_BUNDLE (a
 #          secrets run only); PB_AWS_ROLE_ARN, PB_S3_BUCKET, PB_S3_REGION.
 # Sources: PB_SOURCES holds one line per private repo the build needs, the FIRST being the one to build:
 #            <owner>/<repo> <base64 of a read-only deploy key (OpenSSH private key)>
@@ -11,7 +11,11 @@
 # Recipe:  the private repo's .public-builder/<macos|linux|windows>.sh, run from the checkout root with $PB_OUT
 #          (shippable outputs) and $PB_WORK (scratch), and PB_RELEASE=1 when the dispatch asked for a release build
 #          (the recipe then builds what ships, at its shipping profile), and PB_MODE=<mode> when the dispatch named
-#          a mode (a project's own extra job, such as a long test; empty for the default build). Its exit code is the
+#          a mode (a project's own extra job, such as a long test; empty for the default build), and PB_INPUTS=<string>
+#          plus PB_IN_<KEY upper-cased>=<value> per pair when it carried named inputs (the `inputs` input: empty or
+#          key=value;key=value, keys sorted, key ^[a-z][a-z0-9_]{0,23}$, value ^[A-Za-z0-9._,:/-]{1,128}$, at most
+#          10 pairs, at most 900 chars; a bad one fails with exit 5 and the value is never echoed to the public log).
+#          Its exit code is the
 #          result. Every recipe also gets PB_LIB (the folder of scripts/lib; a recipe opts in with . "$PB_LIB/pb.sh").
 # Secrets: only on a dispatch with secrets on. PB_SECRETS_BUNDLE is base64 of a .tar.gz of one folder (a project's
 #          signing files, a test account's password, an "env" file of KEY=VALUE lines). It is unpacked into
@@ -52,8 +56,13 @@ py() { "$PY" "$@" | tr -d '\r'; }   # Windows' python ends lines with \r\n, whic
 # secrets is a boolean like release; debug_minutes is 0-120 (a number, or its string), "!" when anything else.
 read -r PROJECT REF OS_IN RELEASE MODE SECRETS DEBUG_MIN < <(py -c 'import json,re,sys;i=json.load(open(sys.argv[1]))["inputs"];m=str(i.get("mode") or "").strip();d=str(i.get("debug_minutes") or "0").strip();dm=re.fullmatch(r"([0-9]{1,3})(\.0+)?",d);print(i["project"],i["ref"],i["os"],"yes" if str(i.get("release","")).lower()=="true" else "no",m if re.fullmatch(r"[a-z0-9-]{1,32}",m) else ("." if not m else "!"),"yes" if str(i.get("secrets","")).lower()=="true" else "no",dm.group(1) if dm and int(dm.group(1))<=120 else "!")' "$GITHUB_EVENT_PATH")
 [ "$MODE" = . ] && MODE=""
+# inputs: a string, read in its own call so no value can shift the fields above. "." when empty, "!" when not a string
+# or when it holds a newline (read would cut it); the rules are checked below.
+NAMED=$(py -c 'import json,sys;v=json.load(open(sys.argv[1]))["inputs"].get("inputs");v="" if v is None else v;print("!" if not isinstance(v,str) or "\n" in v or "\r" in v else (v if v else "."))' "$GITHUB_EVENT_PATH")
+[ "$NAMED" = . ] && NAMED=""
 RUN_KEY="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
 echo "== public-builder: project=$PROJECT ref=$REF os=$OS_IN release=$RELEASE mode=${MODE:--} secrets=$SECRETS debug_minutes=$DEBUG_MIN run=$RUN_KEY"
+[ -n "$NAMED" ] && [ "$NAMED" != '!' ] && echo "== inputs: $NAMED"   # this goes to the private log only
 echo "== runner: $(uname -a)"
 
 CODE=0; CFG_FAIL=0
@@ -61,6 +70,20 @@ fail() { echo "!! $1"; CODE=${2:-1}; [ "${2:-1}" != 2 ] || CFG_FAIL=1; }
 [[ "$PROJECT" =~ ^[A-Z0-9_]{1,32}$ ]] || fail "bad project alias" 2
 [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || fail "ref must be a full 40-char sha" 2
 [[ "$MODE" =~ ^[a-z0-9-]{0,32}$ ]] || fail "bad mode" 2
+# Named inputs: re-validated here with the dispatcher's own rules. The value is never printed in the failure.
+IN_KEYS=(); IN_VALS=()
+if [ "$NAMED" = '!' ] || [ "${#NAMED}" -gt 900 ]; then fail "bad inputs (not a string, or over 900 chars)" 5
+elif [ -n "$NAMED" ]; then
+  IFS=';' read -r -a IN_PAIRS <<< "$NAMED"; PREV=""
+  [ "${#IN_PAIRS[@]}" -le 10 ] || fail "bad inputs (more than 10 pairs)" 5
+  for PAIR in "${IN_PAIRS[@]}"; do
+    K="${PAIR%%=*}"; V="${PAIR#*=}"
+    if [[ "$PAIR" != *=* ]] || ! [[ "$K" =~ ^[a-z][a-z0-9_]{0,23}$ ]] || ! [[ "$V" =~ ^[A-Za-z0-9._,:/-]{1,128}$ ]] || ! [[ "$K" > "$PREV" ]]; then
+      fail "bad inputs (a pair breaks the key=value rules, or keys are not sorted and unique)" 5; IN_KEYS=(); IN_VALS=(); break
+    fi
+    PREV="$K"; IN_KEYS+=("$K"); IN_VALS+=("$V")
+  done
+fi
 [ -n "${PB_SOURCES:-}" ] || fail "secret PB_${PROJECT}_SOURCES is empty or missing" 2
 [ "$DEBUG_MIN" != "!" ] || { fail "bad debug_minutes (0-120)" 2; DEBUG_MIN=0; }
 # The bundle is taken out of the environment at once; nothing below can pass it on.
@@ -146,12 +169,20 @@ export PB_OUT="$WORK/out" PB_WORK="$WORK/scratch"; mkdir -p "$PB_OUT" "$PB_WORK"
 RECIPE=".public-builder/$FAMILY.sh"
 RELEASE_ENV=(); [ "$RELEASE" = yes ] && RELEASE_ENV=(PB_RELEASE=1)
 [ -n "$MODE" ] && RELEASE_ENV+=(PB_MODE="$MODE")
+# Named inputs reach the recipe as PB_INPUTS=<the string> and one PB_IN_<KEY>=<value> per pair (only after they validated).
+IN_SCRUB=()
+if [ "${#IN_KEYS[@]}" -gt 0 ]; then
+  RELEASE_ENV+=(PB_INPUTS="$NAMED")
+  for i in "${!IN_KEYS[@]}"; do
+    K=$(printf '%s' "${IN_KEYS[$i]}" | tr 'a-z' 'A-Z'); RELEASE_ENV+=("PB_IN_$K=${IN_VALS[$i]}"); IN_SCRUB+=(-u "PB_IN_$K")
+  done
+fi
 # What a recipe (and a debug shell) is told besides the cache credentials: the helper library's folder always; on a
 # secrets run the unpacked folder and the env file's variables. Values are never echoed.
 LIB_ENV=(PB_LIB="$HERE/scripts/lib")
 [ -n "$PB_SECRETS_DIR" ] && LIB_ENV+=(PB_SECRETS="$PB_SECRETS_DIR")
 SCRUB=(-u PB_SOURCES -u PB_SECRETS_BUNDLE -u PB_AWS_ROLE_ARN -u PB_S3_BUCKET -u PB_S3_REGION
-       -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u PB_RELEASE -u PB_MODE -u PB_SECRETS -u PB_LIB -u PB_B2_KEY_ID -u PB_B2_APP_KEY -u PB_B2_BUCKET -u PB_B2_CACHE -u PB_B2_TRUSTED)
+       -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u PB_RELEASE -u PB_MODE -u PB_INPUTS ${IN_SCRUB[@]+"${IN_SCRUB[@]}"} -u PB_SECRETS -u PB_LIB -u PB_B2_KEY_ID -u PB_B2_APP_KEY -u PB_B2_BUCKET -u PB_B2_CACHE -u PB_B2_TRUSTED)
 
 # Undo what a secrets run put on the runner: the unpacked folder, the keychain and the profiles pb_apple_signing made.
 cleanup_secrets() {
