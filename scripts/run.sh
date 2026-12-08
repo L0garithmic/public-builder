@@ -165,7 +165,15 @@ app_tokens() {
   for o in $owners; do
     names=(); for r in "${APP_REPOS[@]}"; do [ "$(printf '%s' "${r%%/*}" | tr A-Z a-z)" = "$(printf '%s' "$o" | tr A-Z a-z)" ] && names+=("${r#*/}"); done
     st=$(gh_api "$jwt" GET "/repos/$o/${names[0]}/installation"); id=$(api_field id)
-    [ "$st" = 200 ] && [ -n "$id" ] || { fail "the reader app is not installed for $o/${names[0]} (HTTP $st: $(api_field message))" 3; rm -f "$API_BODY"; return; }
+    if [ "$st" != 200 ] || [ -z "$id" ]; then
+      fail "the reader app is not installed for $o/${names[0]} (HTTP $st: $(api_field message))" 3
+      # where it is installed (accounts and repository selection only), for the private log
+      st=$(gh_api "$jwt" GET "/app/installations?per_page=100")
+      echo "== the reader app's installations (HTTP $st): $(py -c 'import json,sys
+try: print(", ".join("%s (%s, %s)" % (i["account"]["login"], i["account"]["type"], i["repository_selection"]) for i in json.load(open(sys.argv[1]))) or "none")
+except Exception: print("unreadable")' "$API_BODY")"
+      rm -f "$API_BODY"; return
+    fi
     st=$(gh_api "$jwt" POST "/app/installations/$id/access_tokens" \
       "$(py -c 'import json,sys;print(json.dumps({"repositories":sys.argv[1:],"permissions":{"contents":"read"}}))' "${names[@]}")")
     tok=$(api_field token)
