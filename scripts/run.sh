@@ -4,15 +4,13 @@
 #
 # Inputs:  $GITHUB_EVENT_PATH (project, ref, os, release, mode, inputs, secrets, debug_minutes); PB_SOURCES; PB_SECRETS_BUNDLE (a
 #          secrets run only); PB_AWS_ROLE_ARN, PB_S3_BUCKET, PB_S3_REGION; PB_APP_ID, PB_APP_KEY (the reader app).
-# Sources: PB_SOURCES holds one line per private repo the build needs, the FIRST being the one to build, either
-#            <owner>/<repo>                         read through the builder's GitHub App (the usual form), or
-#            <owner>/<repo> <base64 of a read-only deploy key (OpenSSH private key)>   (the older form, while projects move)
-#          App lines: the app (Contents: read, Metadata: read; its id PB_APP_ID, its private key PB_APP_KEY) mints one
+# Sources: PB_SOURCES holds one line per private repo the build needs, <owner>/<repo>, the FIRST being the one to build,
+#          all read through the builder's GitHub App (a line that still carries a deploy key is refused: exit 2).
+#          The app (Contents: read, Metadata: read; its id PB_APP_ID, its private key PB_APP_KEY) mints one
 #          installation token per owner at the start of the run, limited to exactly that owner's repos in the list and
 #          to contents:read; it lasts an hour and is revoked when the recipe ends. The key is in a file only while the
 #          JWT is signed. Git sends the token as an Authorization header for those repos only (http.<url>.extraHeader),
 #          and their ssh URLs are rewritten to https, so https/ssh URLs (Cargo, npm, submodules) resolve through it.
-#          Deploy-key lines: each repo gets its own ssh alias and git insteadOf, as before.
 # Recipe:  the private repo's .public-builder/<macos|linux|windows>.sh, run from the checkout root with $PB_OUT
 #          (shippable outputs) and $PB_WORK (scratch), and PB_RELEASE=1 when the dispatch asked for a release build
 #          (the recipe then builds what ships, at its shipping profile), and PB_MODE=<mode> when the dispatch named
@@ -204,10 +202,7 @@ revoke_tokens() {
   APP_TOKENS=()
 }
 
-# --- ssh: one alias per private repo, pinned GitHub host key ----------------------------------------------------
-SSHD="$WORK/ssh"; mkdir -p "$SSHD"; chmod 700 "$SSHD"
-echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"$SSHD/known_hosts"
-: >"$SSHD/config"
+# --- the repository list ---------------------------------------------------------------------------------------
 export GIT_CONFIG_GLOBAL="$WORK/gitconfig"; : >"$GIT_CONFIG_GLOBAL"
 MAIN_REPO=""; i=0; APP_REPOS=()
 if [ "$CODE" = 0 ]; then
@@ -215,21 +210,15 @@ if [ "$CODE" = 0 ]; then
     [ -n "$repo" ] || continue
     i=$((i+1))
     [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { fail "bad repo in sources line $i" 2; break; }
+    [ -z "$key" ] || { fail "sources line $i carries a deploy key; builders read sources through the reader app only (ci_keys { project, repos })" 2; break; }
     [ -n "$MAIN_REPO" ] || MAIN_REPO="$repo"
-    if [ -z "$key" ]; then APP_REPOS+=("$repo"); continue; fi   # read through the app (below)
-    printf '%s' "$key" | base64 -d >"$SSHD/key$i" 2>/dev/null || printf '%s' "$key" | base64 -D >"$SSHD/key$i"
-    chmod 600 "$SSHD/key$i"
-    printf 'Host pb%s\n  HostName github.com\n  User git\n  HostKeyAlias github.com\n  IdentityFile %s\n  IdentitiesOnly yes\n  UserKnownHostsFile %s\n  StrictHostKeyChecking yes\n' \
-      "$i" "$SSHD/key$i" "$SSHD/known_hosts" >>"$SSHD/config"
-    for from in "https://github.com/$repo" "ssh://git@github.com/$repo" "git@github.com:$repo"; do
-      git config --global --add "url.pb$i:$repo.insteadOf" "$from"
-    done
+    APP_REPOS+=("$repo")
   done <<<"$PB_SOURCES"
   [ -n "$MAIN_REPO" ] || fail "no sources" 2
 fi
-[ "$CODE" = 0 ] && [ "${#APP_REPOS[@]}" -gt 0 ] && app_tokens
-# No prompt and no credential manager window: a repo the app or a deploy key does not cover fails at once.
-export GIT_SSH_COMMAND="ssh -F $SSHD/config" CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
+[ "$CODE" = 0 ] && app_tokens
+# No prompt and no credential manager window: a repo the app does not cover fails at once.
+export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
 git config --global advice.detachedHead false
 
 # --- checkout ---------------------------------------------------------------------------------------------------
@@ -346,7 +335,7 @@ if [ "$CODE" = 0 ]; then
     fail "$RECIPE has no modes (it never reads PB_MODE)" 4
   else
     echo "== recipe $RECIPE${RELEASE_ENV[@]+ (${RELEASE_ENV[*]})}"
-    # The recipe never sees the deploy keys' secret, the store's names or the OIDC request token; it gets only the
+    # The recipe never sees the sources list, the app's key, the store's names or the OIDC request token; it gets only the
     # cache-scoped credentials above.
     # The recipe's time limit works the same on every runner OS (Linux, macOS, Windows x64 and ARM; perl's alarm does not
     # on Windows, where a blocked recipe ran until GitHub cancelled the job at 150 minutes and left no log). The recipe
