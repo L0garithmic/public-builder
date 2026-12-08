@@ -85,6 +85,10 @@ jobs:
         # Inputs are read from $GITHUB_EVENT_PATH, not env, so the step header shows nothing.
         env:
           PB_SOURCES: ${{ secrets[format('PB_{0}_SOURCES', inputs.project)] }}
+          # The reader GitHub App (Contents: read, Metadata: read): run.sh mints a one-hour token limited to the repos named
+          # in PB_SOURCES and revokes it when the recipe ends. The id is public; the key never reaches the recipe.
+          PB_APP_ID: ${{ vars.PB_APP_ID }}
+          PB_APP_KEY: ${{ secrets.PB_APP_KEY }}
           # Only a secrets run reads the project's bundle; any other run gets an empty value.
           PB_SECRETS_BUNDLE: ${{ inputs.secrets && secrets[format('PB_{0}_SECRETS', inputs.project)] || '' }}
           PB_AWS_ROLE_ARN: ${{ secrets.PB_AWS_ROLE_ARN }}
