@@ -3,11 +3,16 @@
 # private S3; the public log gets one line: PASS|FAIL exit=N log=stored|NOT-stored [ship=<stage>] t=<seconds>.
 #
 # Inputs:  $GITHUB_EVENT_PATH (project, ref, os, release, mode, inputs, secrets, debug_minutes); PB_SOURCES; PB_SECRETS_BUNDLE (a
-#          secrets run only); PB_AWS_ROLE_ARN, PB_S3_BUCKET, PB_S3_REGION.
-# Sources: PB_SOURCES holds one line per private repo the build needs, the FIRST being the one to build:
-#            <owner>/<repo> <base64 of a read-only deploy key (OpenSSH private key)>
-#          Each repo gets its own ssh alias and git insteadOf, so https://github.com/<o>/<r> URLs (Cargo, npm,
-#          submodules) resolve through its deploy key.
+#          secrets run only); PB_AWS_ROLE_ARN, PB_S3_BUCKET, PB_S3_REGION; PB_APP_ID, PB_APP_KEY (the reader app).
+# Sources: PB_SOURCES holds one line per private repo the build needs, the FIRST being the one to build, either
+#            <owner>/<repo>                         read through the builder's GitHub App (the usual form), or
+#            <owner>/<repo> <base64 of a read-only deploy key (OpenSSH private key)>   (the older form, while projects move)
+#          App lines: the app (Contents: read, Metadata: read; its id PB_APP_ID, its private key PB_APP_KEY) mints one
+#          installation token per owner at the start of the run, limited to exactly that owner's repos in the list and
+#          to contents:read; it lasts an hour and is revoked when the recipe ends. The key is in a file only while the
+#          JWT is signed. Git sends the token as an Authorization header for those repos only (http.<url>.extraHeader),
+#          and their ssh URLs are rewritten to https, so https/ssh URLs (Cargo, npm, submodules) resolve through it.
+#          Deploy-key lines: each repo gets its own ssh alias and git insteadOf, as before.
 # Recipe:  the private repo's .public-builder/<macos|linux|windows>.sh, run from the checkout root with $PB_OUT
 #          (shippable outputs) and $PB_WORK (scratch), and PB_RELEASE=1 when the dispatch asked for a release build
 #          (the recipe then builds what ships, at its shipping profile), and PB_MODE=<mode> when the dispatch named
@@ -125,19 +130,86 @@ if [ "$SECRETS" = yes ] && [ "$CODE" = 0 ]; then
   fi
 fi
 BUNDLE=""
+# The app's private key is taken out of the environment at once too; it is written to a file only to sign the JWT.
+APP_KEY="${PB_APP_KEY:-}"; APP_ID="${PB_APP_ID:-}"; unset PB_APP_KEY
 mark setup
+
+# --- the reader app: one installation token per owner, for exactly that owner's repos in the list -----------------
+# Nothing here prints a token, the JWT or the key, to either log; a failure names the owner, the stage and GitHub's
+# HTTP status and message only.
+APP_TOKENS=()
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+gh_api() {   # gh_api <bearer> <method> <path> [json body]: answers the body; GH_STATUS is the HTTP status
+  local out; out=$(curl -sS -w '\n%{http_code}' -X "$2" -H "Authorization: Bearer $1" -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2022-11-28" ${4:+-H "Content-Type: application/json" --data "$4"} "https://api.github.com$3" 2>/dev/null)
+  GH_STATUS="${out##*$'\n'}"; printf '%s' "${out%$'\n'*}"
+}
+api_msg() { py -c 'import json,sys
+try: print(json.load(sys.stdin).get("message","")[:120])
+except Exception: print("")'; }
+app_tokens() {
+  [[ "$APP_ID" =~ ^[0-9]{1,12}$ ]] || { fail "the reader app's id (variable PB_APP_ID) is missing" 2; return; }
+  [ -n "$APP_KEY" ] || { fail "the reader app's key (secret PB_APP_KEY) is missing" 2; return; }
+  local kf="$WORK/app.pem" now hdr pl sig jwt owners o r names body id tok
+  ( umask 077; printf '%s\n' "$APP_KEY" >"$kf" ); APP_KEY=""
+  now=$(date +%s)
+  hdr=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+  pl=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now-60)) $((now+540)) "$APP_ID" | b64url)
+  sig=$(printf '%s.%s' "$hdr" "$pl" | openssl dgst -sha256 -sign "$kf" -binary 2>/dev/null | b64url)
+  rm -f "$kf"
+  [ -n "$sig" ] || { fail "the reader app's key did not sign (not a PEM private key?)" 2; return; }
+  jwt="$hdr.$pl.$sig"
+  owners=$(printf '%s\n' "${APP_REPOS[@]}" | cut -d/ -f1 | awk '!s[tolower($0)]++')
+  for o in $owners; do
+    names=(); for r in "${APP_REPOS[@]}"; do [ "$(printf '%s' "${r%%/*}" | tr A-Z a-z)" = "$(printf '%s' "$o" | tr A-Z a-z)" ] && names+=("${r#*/}"); done
+    body=$(gh_api "$jwt" GET "/repos/$o/${names[0]}/installation")
+    id=$(printf '%s' "$body" | py -c 'import json,sys
+try: print(json.load(sys.stdin).get("id",""))
+except Exception: print("")')
+    [ "$GH_STATUS" = 200 ] && [ -n "$id" ] || { fail "the reader app is not installed for $o/${names[0]} (HTTP $GH_STATUS: $(printf '%s' "$body" | api_msg))" 3; return; }
+    body=$(gh_api "$jwt" POST "/app/installations/$id/access_tokens" \
+      "$(py -c 'import json,sys;print(json.dumps({"repositories":sys.argv[1:],"permissions":{"contents":"read"}}))' "${names[@]}")")
+    tok=$(printf '%s' "$body" | py -c 'import json,sys
+try: print(json.load(sys.stdin).get("token",""))
+except Exception: print("")')
+    [ "$GH_STATUS" = 201 ] && [ -n "$tok" ] || { fail "the reader app could not get a token for $o (${#names[@]} repo(s); HTTP $GH_STATUS: $(printf '%s' "$body" | api_msg))" 3; return; }
+    APP_TOKENS+=("$tok")
+    local hv; hv="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$tok" | openssl base64 -A)"
+    for r in "${names[@]}"; do
+      # http.<url> matches a URL's path whole segment by segment, so <repo> and <repo>.git are each named.
+      for u in "https://github.com/$o/$r" "https://github.com/$o/$r.git"; do
+        git config --global --add "http.$u.extraHeader" "$hv"
+      done
+      for from in "ssh://git@github.com/$o/$r" "git@github.com:$o/$r"; do
+        git config --global --add "url.https://github.com/$o/$r.insteadOf" "$from"
+      done
+    done
+    echo "== sources: app token for $o (${#names[@]} repo(s), contents:read, 1 h)"
+  done
+  jwt=""
+}
+# Revoke the run's app tokens (after the recipe and any debug session; the EXIT trap too). A failure only means the
+# token lives out its hour.
+revoke_tokens() {
+  local t
+  for t in ${APP_TOKENS[@]+"${APP_TOKENS[@]}"}; do gh_api "$t" DELETE /installation/token >/dev/null; done
+  [ "${#APP_TOKENS[@]}" = 0 ] || echo "== sources: ${#APP_TOKENS[@]} app token(s) revoked"
+  APP_TOKENS=()
+}
 
 # --- ssh: one alias per private repo, pinned GitHub host key ----------------------------------------------------
 SSHD="$WORK/ssh"; mkdir -p "$SSHD"; chmod 700 "$SSHD"
 echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"$SSHD/known_hosts"
 : >"$SSHD/config"
 export GIT_CONFIG_GLOBAL="$WORK/gitconfig"; : >"$GIT_CONFIG_GLOBAL"
-MAIN_REPO=""; i=0
+MAIN_REPO=""; i=0; APP_REPOS=()
 if [ "$CODE" = 0 ]; then
   while read -r repo key; do
     [ -n "$repo" ] || continue
     i=$((i+1))
     [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { fail "bad repo in sources line $i" 2; break; }
+    [ -n "$MAIN_REPO" ] || MAIN_REPO="$repo"
+    if [ -z "$key" ]; then APP_REPOS+=("$repo"); continue; fi   # read through the app (below)
     printf '%s' "$key" | base64 -d >"$SSHD/key$i" 2>/dev/null || printf '%s' "$key" | base64 -D >"$SSHD/key$i"
     chmod 600 "$SSHD/key$i"
     printf 'Host pb%s\n  HostName github.com\n  User git\n  HostKeyAlias github.com\n  IdentityFile %s\n  IdentitiesOnly yes\n  UserKnownHostsFile %s\n  StrictHostKeyChecking yes\n' \
@@ -145,11 +217,12 @@ if [ "$CODE" = 0 ]; then
     for from in "https://github.com/$repo" "ssh://git@github.com/$repo" "git@github.com:$repo"; do
       git config --global --add "url.pb$i:$repo.insteadOf" "$from"
     done
-    [ -n "$MAIN_REPO" ] || MAIN_REPO="$repo"
   done <<<"$PB_SOURCES"
   [ -n "$MAIN_REPO" ] || fail "no sources" 2
 fi
-export GIT_SSH_COMMAND="ssh -F $SSHD/config" CARGO_NET_GIT_FETCH_WITH_CLI=true
+[ "$CODE" = 0 ] && [ "${#APP_REPOS[@]}" -gt 0 ] && app_tokens
+# No prompt and no credential manager window: a repo the app or a deploy key does not cover fails at once.
+export GIT_SSH_COMMAND="ssh -F $SSHD/config" CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
 git config --global advice.detachedHead false
 
 # --- checkout ---------------------------------------------------------------------------------------------------
@@ -181,12 +254,13 @@ fi
 # secrets run the unpacked folder and the env file's variables. Values are never echoed.
 LIB_ENV=(PB_LIB="$HERE/scripts/lib")
 [ -n "$PB_SECRETS_DIR" ] && LIB_ENV+=(PB_SECRETS="$PB_SECRETS_DIR")
-SCRUB=(-u PB_SOURCES -u PB_SECRETS_BUNDLE -u PB_AWS_ROLE_ARN -u PB_S3_BUCKET -u PB_S3_REGION
+SCRUB=(-u PB_SOURCES -u PB_SECRETS_BUNDLE -u PB_APP_ID -u PB_APP_KEY -u PB_AWS_ROLE_ARN -u PB_S3_BUCKET -u PB_S3_REGION
        -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u PB_RELEASE -u PB_MODE -u PB_INPUTS ${IN_SCRUB[@]+"${IN_SCRUB[@]}"} -u PB_SECRETS -u PB_LIB -u PB_B2_KEY_ID -u PB_B2_APP_KEY -u PB_B2_BUCKET -u PB_B2_CACHE -u PB_B2_TRUSTED)
 
 # Undo what a secrets run put on the runner: the unpacked folder, the keychain and the profiles pb_apple_signing made.
 cleanup_secrets() {
   local kind path nk=0 np=0
+  revoke_tokens
   if [ -f "$PB_WORK/.pb-cleanup" ]; then
     while read -r kind path; do
       case "$kind" in
