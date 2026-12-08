@@ -397,11 +397,16 @@ seal() {  # seal <plain file> <out .pbenc>
   rm -rf "$d"
 }
 
-ship() {  # one recursive upload of the sealed files
+ship() {  # one recursive upload of the sealed files, tried 3 times (one S3 error lost run 47984726064's log, 2026-12-08)
   sts "pb-$RUN_KEY" 900 || { SHIP_ERR=$STS_ERR; return 1; }
   SHIP_ERR=put
-  AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_SESSION_TOKEN="$ST" \
-    aws s3 cp --recursive --only-show-errors --region "$PB_S3_REGION" "$WORK/ship" "s3://$PB_S3_BUCKET/$PREFIX/"
+  local try
+  for try in 1 2 3; do
+    AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_SESSION_TOKEN="$ST" \
+      aws s3 cp --recursive --only-show-errors --region "$PB_S3_REGION" "$WORK/ship" "s3://$PB_S3_BUCKET/$PREFIX/" && return 0
+    [ "$try" = 3 ] || sleep $((try * 10))
+  done
+  return 1
 }
 
 PREFIX="$PROJECT/$RUN_KEY"
