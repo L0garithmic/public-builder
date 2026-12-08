@@ -139,18 +139,20 @@ mark setup
 # HTTP status and message only.
 APP_TOKENS=()
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
-gh_api() {   # gh_api <bearer> <method> <path> [json body]: answers the body; GH_STATUS is the HTTP status
-  local out; out=$(curl -sS -w '\n%{http_code}' -X "$2" -H "Authorization: Bearer $1" -H "Accept: application/vnd.github+json" \
-    -H "X-GitHub-Api-Version: 2022-11-28" ${4:+-H "Content-Type: application/json" --data "$4"} "https://api.github.com$3" 2>/dev/null)
-  GH_STATUS="${out##*$'\n'}"; printf '%s' "${out%$'\n'*}"
+# gh_api <bearer> <method> <path> [json body]: prints the HTTP status (000 when unreachable); the body is in $API_BODY.
+# (A status kept in a variable would be lost: callers run it in $(...), a subshell.)
+API_BODY="$WORK/api.json"
+gh_api() {
+  curl -sS -o "$API_BODY" -w '%{http_code}' -X "$2" -H "Authorization: Bearer $1" -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2022-11-28" ${4:+-H "Content-Type: application/json" --data "$4"} "https://api.github.com$3" 2>/dev/null || true
 }
-api_msg() { py -c 'import json,sys
-try: print(json.load(sys.stdin).get("message","")[:120])
-except Exception: print("")'; }
+api_field() { py -c 'import json,sys
+try: print(str(json.load(open(sys.argv[1])).get(sys.argv[2],""))[:120])
+except Exception: print("")' "$API_BODY" "$1"; }
 app_tokens() {
   [[ "$APP_ID" =~ ^[0-9]{1,12}$ ]] || { fail "the reader app's id (variable PB_APP_ID) is missing" 2; return; }
   [ -n "$APP_KEY" ] || { fail "the reader app's key (secret PB_APP_KEY) is missing" 2; return; }
-  local kf="$WORK/app.pem" now hdr pl sig jwt owners o r names body id tok
+  local kf="$WORK/app.pem" now hdr pl sig jwt owners o r names st id tok
   ( umask 077; printf '%s\n' "$APP_KEY" >"$kf" ); APP_KEY=""
   now=$(date +%s)
   hdr=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
@@ -162,17 +164,13 @@ app_tokens() {
   owners=$(printf '%s\n' "${APP_REPOS[@]}" | cut -d/ -f1 | awk '!s[tolower($0)]++')
   for o in $owners; do
     names=(); for r in "${APP_REPOS[@]}"; do [ "$(printf '%s' "${r%%/*}" | tr A-Z a-z)" = "$(printf '%s' "$o" | tr A-Z a-z)" ] && names+=("${r#*/}"); done
-    body=$(gh_api "$jwt" GET "/repos/$o/${names[0]}/installation")
-    id=$(printf '%s' "$body" | py -c 'import json,sys
-try: print(json.load(sys.stdin).get("id",""))
-except Exception: print("")')
-    [ "$GH_STATUS" = 200 ] && [ -n "$id" ] || { fail "the reader app is not installed for $o/${names[0]} (HTTP $GH_STATUS: $(printf '%s' "$body" | api_msg))" 3; return; }
-    body=$(gh_api "$jwt" POST "/app/installations/$id/access_tokens" \
+    st=$(gh_api "$jwt" GET "/repos/$o/${names[0]}/installation"); id=$(api_field id)
+    [ "$st" = 200 ] && [ -n "$id" ] || { fail "the reader app is not installed for $o/${names[0]} (HTTP $st: $(api_field message))" 3; rm -f "$API_BODY"; return; }
+    st=$(gh_api "$jwt" POST "/app/installations/$id/access_tokens" \
       "$(py -c 'import json,sys;print(json.dumps({"repositories":sys.argv[1:],"permissions":{"contents":"read"}}))' "${names[@]}")")
-    tok=$(printf '%s' "$body" | py -c 'import json,sys
-try: print(json.load(sys.stdin).get("token",""))
-except Exception: print("")')
-    [ "$GH_STATUS" = 201 ] && [ -n "$tok" ] || { fail "the reader app could not get a token for $o (${#names[@]} repo(s); HTTP $GH_STATUS: $(printf '%s' "$body" | api_msg))" 3; return; }
+    tok=$(api_field token)
+    [ "$st" = 201 ] && [ -n "$tok" ] || { fail "the reader app could not get a token for $o (${#names[@]} repo(s); HTTP $st: $(api_field message))" 3; rm -f "$API_BODY"; return; }
+    rm -f "$API_BODY"
     APP_TOKENS+=("$tok")
     local hv; hv="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$tok" | openssl base64 -A)"
     for r in "${names[@]}"; do
@@ -193,6 +191,7 @@ except Exception: print("")')
 revoke_tokens() {
   local t
   for t in ${APP_TOKENS[@]+"${APP_TOKENS[@]}"}; do gh_api "$t" DELETE /installation/token >/dev/null; done
+  rm -f "$API_BODY"
   [ "${#APP_TOKENS[@]}" = 0 ] || echo "== sources: ${#APP_TOKENS[@]} app token(s) revoked"
   APP_TOKENS=()
 }
