@@ -147,7 +147,7 @@ gh_api() {
     -H "X-GitHub-Api-Version: 2022-11-28" ${4:+-H "Content-Type: application/json" --data "$4"} "https://api.github.com$3" 2>/dev/null || true
 }
 api_field() { py -c 'import json,sys
-try: print(str(json.load(open(sys.argv[1])).get(sys.argv[2],""))[:120])
+try: v=str(json.load(open(sys.argv[1])).get(sys.argv[2],"")); print(v[:120] if sys.argv[2]=="message" else v)
 except Exception: print("")' "$API_BODY" "$1"; }
 app_tokens() {
   [[ "$APP_ID" =~ ^[0-9]{1,12}$ ]] || { fail "the reader app's id (variable PB_APP_ID) is missing" 2; return; }
