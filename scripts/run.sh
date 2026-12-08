@@ -262,7 +262,7 @@ fi
 LIB_ENV=(PB_LIB="$HERE/scripts/lib")
 [ -n "$PB_SECRETS_DIR" ] && LIB_ENV+=(PB_SECRETS="$PB_SECRETS_DIR")
 SCRUB=(-u PB_SOURCES -u PB_SECRETS_BUNDLE -u PB_APP_ID -u PB_APP_KEY -u PB_AWS_ROLE_ARN -u PB_S3_BUCKET -u PB_S3_REGION
-       -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u PB_RELEASE -u PB_MODE -u PB_INPUTS ${IN_SCRUB[@]+"${IN_SCRUB[@]}"} -u PB_SECRETS -u PB_LIB -u PB_B2_KEY_ID -u PB_B2_APP_KEY -u PB_B2_BUCKET -u PB_B2_CACHE -u PB_B2_TRUSTED)
+       -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u PB_RELEASE -u PB_MODE -u PB_INPUTS ${IN_SCRUB[@]+"${IN_SCRUB[@]}"} -u PB_SECRETS -u PB_LIB -u PB_B2_BUCKET -u PB_B2_CACHE -u PB_B2_TRUSTED)
 
 # Undo what a secrets run put on the runner: the unpacked folder, the keychain and the profiles pb_apple_signing made.
 cleanup_secrets() {
@@ -301,8 +301,8 @@ c=g("Code"); print("ERR",c or "unknown","-") if c or not g("AccessKeyId") else p
 
 # Compile cache for the recipe, handed over as sccache's S3 settings (and the aws CLI's, for a recipe's own tarballs).
 # Optional: a recipe that sets RUSTC_WRAPPER=sccache uses it; without it nothing changes. A failure only means a
-# cold build. It lives on Backblaze B2 (S3-compatible; downloads ~$0.01/GB against S3's $0.09, about the same speed:
-# the speedtest mode below). Each project has two B2 keys, each limited to its own prefix: PB_<ALIAS>_B2 for
+# cold build. It lives on Backblaze B2 (S3-compatible; downloads ~$0.01/GB against S3's $0.09, about the same speed,
+# measured 2026-12-05). Each project has two B2 keys, each limited to its own prefix: PB_<ALIAS>_B2 for
 # cache/<PROJECT>/ and PB_<ALIAS>_B2T for trusted/<PROJECT>/. build.yml hands a release or secrets run only the
 # trusted key (PB_B2_TRUSTED) and any other run only the plain one (PB_B2_CACHE), so a plain CI run (any commit) cannot plant what they restore.
 # The bucket deletes every entry 14 days after it is written (pb_cache_save keeps the newest 2 copies of a cache). A project without a B2 key falls back to S3.
@@ -310,7 +310,7 @@ CACHE_ENV=()
 B2E=https://s3.us-east-005.backblazeb2.com
 B2K="${PB_B2_CACHE:-}" CP="cache/$PROJECT/$OS_IN"
 if [ "$RELEASE" = yes ] || [ "$SECRETS" = yes ]; then B2K="${PB_B2_TRUSTED:-}" CP="trusted/$PROJECT/$OS_IN"; fi
-if [ "$CODE" = 0 ] && [ "$MODE" != speedtest ] && [[ "$B2K" == ?*:?* ]] && [ -n "${PB_B2_BUCKET:-}" ]; then
+if [ "$CODE" = 0 ] && [[ "$B2K" == ?*:?* ]] && [ -n "${PB_B2_BUCKET:-}" ]; then
   # The aws CLI (a recipe's own tarballs) on B2: the classic transfer client, which retries; the CRT one gave up on a
   # slow first byte after a full upload (AWS_ERROR_HTTP_RESPONSE_FIRST_BYTE_TIMEOUT) and stored nothing.
   printf '%s\n' '[default]' 'retry_mode = standard' 'max_attempts = 8' 's3 =' '  preferred_transfer_client = classic' \
@@ -336,61 +336,9 @@ elif [ "$CODE" = 0 ] && [ -n "${PB_AWS_ROLE_ARN:-}" ]; then
 fi
 mark cache-creds
 
-# SPEED TEST (mode speedtest, for weighing Backblaze B2 against S3 as the cache store): the S3 cache prefix of this project/runner, copied S3 ->
-# disk, disk -> B2, B2 -> disk, each with 64 workers (a bulk sync) and 8 (about what sccache's on-demand reads see),
-# plus per-object latency. Same files both ways. No recipe runs.
-speedtest() (
-  set +e
-  local d="$PB_WORK/st" B2E=https://s3.us-east-005.backblazeb2.com S5
-  mkdir -p "$d" && cd "$d" || return 1
-  case "$(uname -s)" in
-    MINGW*|MSYS*) curl -sfL -o s5.zip https://github.com/peak/s5cmd/releases/download/v2.3.0/s5cmd_2.3.0_Windows-64bit.zip \
-                    && /c/Windows/System32/tar.exe -xf s5.zip s5cmd.exe; S5="$d/s5cmd.exe" ;;
-    *) curl -sfL https://github.com/peak/s5cmd/releases/download/v2.3.0/s5cmd_2.3.0_Linux-64bit.tar.gz | tar xz s5cmd; S5="$d/s5cmd" ;;
-  esac
-  [ -x "$S5" ] || { echo "SPEED no s5cmd"; return 1; }
-  s3() { AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_SESSION_TOKEN="$ST" AWS_REGION="$PB_S3_REGION" "$S5" "$@"; }
-  b2() { AWS_ACCESS_KEY_ID="$PB_B2_KEY_ID" AWS_SECRET_ACCESS_KEY="$PB_B2_APP_KEY" AWS_SESSION_TOKEN= AWS_REGION=us-east-005 \
-           "$S5" --endpoint-url "$B2E" "$@"; }
-  now() { date +%s.%N; }
-  # run <label> <dir to measure> <cmd...>: wall time, files, MB and MB/s
-  run() {
-    local label=$1 dir=$2; shift 2
-    local s e n mb; s=$(now); "$@" >"$d/out" 2>"$d/err"; local rc=$?; e=$(now)
-    n=$(find "$dir" -type f 2>/dev/null | wc -l); mb=$(du -sm "$dir" 2>/dev/null | cut -f1)
-    awk -v l="$label" -v s="$s" -v e="$e" -v n="$n" -v mb="$mb" -v rc="$rc" \
-      'BEGIN{t=e-s; printf "SPEED %-28s %6.1fs  %5d files  %6d MB  %7.1f MB/s  rc=%d\n", l, t, n, mb, (t>0?mb/t:0), rc}'
-    [ "$rc" = 0 ] || head -c 400 "$d/err"
-  }
-  SRCP="s3://$PB_S3_BUCKET/cache/$PROJECT/$OS_IN"
-  DSTP="s3://$PB_B2_BUCKET/speedtest/$OS_IN"
-  run "S3 -> disk, 64 workers"  s3a  s3 --numworkers 64 cp "$SRCP/*" s3a/
-  run "S3 -> disk, 8 workers"   s3b  s3 --numworkers 8 cp "$SRCP/*" s3b/
-  rm -rf s3b
-  run "disk -> B2, 64 workers"  s3a  b2 --numworkers 64 cp "s3a/*" "$DSTP/"
-  run "B2 -> disk, 64 workers"  b2a  b2 --numworkers 64 cp "$DSTP/*" b2a/
-  run "B2 -> disk, 8 workers"   b2b  b2 --numworkers 8 cp "$DSTP/*" b2b/
-  # Latency: 30 objects one at a time (one process each, ~same overhead both ways), from the smallest files.
-  local keys; keys=$(cd s3a && find . -type f -size -64k | head -30 | sed 's|^\./||')
-  for side in S3 B2; do
-    local s e c=0; s=$(now)
-    for k in $keys; do
-      if [ $side = S3 ]; then s3 cat "$SRCP/$k" >/dev/null 2>&1; else b2 cat "$DSTP/$k" >/dev/null 2>&1; fi && c=$((c+1))
-    done; e=$(now)
-    awk -v l="$side" -v s="$s" -v e="$e" -v c="$c" 'BEGIN{printf "SPEED latency %s: %d small objects, %.0f ms each (incl. process start)\n", l, c, (c?(e-s)*1000/c:0)}'
-  done
-  # Same for a no-op (process start alone), to subtract.
-  local s e; s=$(now); for i in $(seq 1 10); do "$S5" version >/dev/null 2>&1; done; e=$(now)
-  awk -v s="$s" -v e="$e" 'BEGIN{printf "SPEED s5cmd process start: %.0f ms\n", (e-s)*100}'
-  rm -rf s3a b2a b2b
-)
-SKIP_RECIPE=; TIMED_OUT=
-if [ "$CODE" = 0 ] && [ "$MODE" = speedtest ]; then
-  echo "== speed test (no recipe)"; speedtest; SKIP_RECIPE=1
-fi
-mark speedtest
+TIMED_OUT=
 
-if [ "$CODE" = 0 ] && [ -z "$SKIP_RECIPE" ]; then
+if [ "$CODE" = 0 ]; then
   if [ ! -f "$SRC/$RECIPE" ]; then
     fail "no $RECIPE in the source" 4
   elif [ -n "$MODE" ] && ! grep -q 'PB_MODE' "$SRC/$RECIPE"; then

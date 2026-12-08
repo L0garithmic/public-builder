@@ -100,7 +100,4 @@ jobs:
           PB_B2_CACHE: ${{ !(inputs.release || inputs.secrets) && secrets[format('PB_{0}_B2', inputs.project)] || '' }}
           PB_B2_TRUSTED: ${{ (inputs.release || inputs.secrets) && secrets[format('PB_{0}_B2T', inputs.project)] || '' }}
           PB_B2_BUCKET: ${{ secrets.PB_B2_BUCKET }}
-          # A key for the whole cache bucket, read only by run.sh's speedtest mode.
-          PB_B2_KEY_ID: ${{ secrets.PB_B2_KEY_ID }}
-          PB_B2_APP_KEY: ${{ secrets.PB_B2_APP_KEY }}
         run: bash scripts/run.sh
