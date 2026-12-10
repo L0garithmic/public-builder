@@ -236,6 +236,21 @@ if [ "$CODE" = 0 ]; then
   { git init -q "$SRC" && git -C "$SRC" remote add origin "https://github.com/$MAIN_REPO" \
     && git -C "$SRC" fetch -q --depth 1 origin "$REF" && git -C "$SRC" checkout -q FETCH_HEAD; } || fail "checkout failed" 3
 fi
+# A submodule whose .gitmodules entry names a branch follows that branch's tip, never the commit the repo records (the
+# owner, 2026-12-10: no Buddy app stays on a pinned MaterialBase). It is checked out at the tip and staged in this
+# throwaway checkout's index, so the gate's copy and every later `git submodule update` in a recipe keep the tip.
+if [ "$CODE" = 0 ] && [ -f "$SRC/.gitmodules" ]; then
+  while read -r key branch; do
+    [ -n "$branch" ] || continue
+    name=${key#submodule.}; name=${name%.branch}
+    path=$(git -C "$SRC" config -f .gitmodules --get "submodule.$name.path") || continue
+    if git -C "$SRC" submodule update -q --init --remote -- "$path" && git -C "$SRC" add -- "$path"; then
+      echo "== submodule $path follows $branch at $(git -C "$SRC/$path" rev-parse --short=12 HEAD)"
+    else
+      fail "submodule $path could not follow $branch" 3; break
+    fi
+  done < <(git -C "$SRC" config -f "$SRC/.gitmodules" --get-regexp '^submodule\..*\.branch$' 2>/dev/null)
+fi
 mark checkout
 
 # --- recipe -----------------------------------------------------------------------------------------------------

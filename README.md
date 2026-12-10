@@ -24,6 +24,11 @@ A dispatch with `inputs` (empty, or `key=value;key=value`: keys sorted, each `^[
 with exit 5 without printing it; the pairs are in the private log's header. They are part of the concurrency group, so runs
 that differ only in `inputs` do not replace each other, and not in the run title.
 
+A submodule whose `.gitmodules` entry has `branch = <name>` follows that branch's tip on every run, not the commit the
+repository records: right after the checkout it is updated with `--remote` and staged in the run's own checkout, so the
+gate and any `git submodule update` in the recipe keep the tip. The private log says `== submodule <path> follows <branch>
+at <commit>`. Every Buddy app's `house-app/materialbase` does this (MaterialBase main; the owner, 2026-12-10).
+
 Opt-in options (a run that asks for none behaves exactly as above):
 * `gate` on (MicroCI's `ci_run` always sends it): before the recipe, `scripts/gate.py` runs the private repository's
   `.public-builder/config.json` `gate` commands in a throwaway copy of the checkout, installing every package folder from the second step on, and a
