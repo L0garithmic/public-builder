@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -16,6 +17,9 @@ import urllib.request
 import zipfile
 
 BUN = "1.4.3"
+# Each step's own limit (config "gate_step_timeout_seconds", 30 to 1700): a hung step fails fast and is named, instead of
+# eating the whole gate's 1800 s (a macOS type check sat 30 min three times, MailBuddy 2026-12-10).
+STEP_LIMIT = 600
 ROOT = os.path.abspath(sys.argv[1])
 WINDOWS = os.name == "nt"
 installed = set()
@@ -37,13 +41,32 @@ def program(name):
     return found or name
 
 
-def run(argv, cwd=ROOT):
+def stop_tree(proc):
+    if WINDOWS:
+        subprocess.call(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    proc.wait()
+
+
+# Runs one command with stdin closed; past `limit` seconds its whole process tree is ended and it answers 124.
+def run(argv, cwd=ROOT, limit=None):
     sys.stdout.flush()
+    limit = limit or STEP_LIMIT
     try:
-        return subprocess.call([program(argv[0])] + argv[1:], cwd=cwd, stdin=subprocess.DEVNULL)
+        proc = subprocess.Popen([program(argv[0])] + argv[1:], cwd=cwd, stdin=subprocess.DEVNULL, start_new_session=not WINDOWS)
     except OSError as e:
         say("!! %s: %s" % (argv[0], e))
         return 127
+    try:
+        return proc.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        stop_tree(proc)
+        say("== gate step TIMED OUT after %ds (gate_step_timeout_seconds): %s" % (limit, " ".join(argv)))
+        return 124
 
 
 def must(argv, cwd=ROOT):
@@ -151,10 +174,15 @@ def prepare(step):
 
 
 def main():
+    global STEP_LIMIT
     try:
         with open(os.path.join(ROOT, ".public-builder", "config.json"), encoding="utf-8-sig") as f:
-            gate = json.load(f).get("gate") or []
+            config = json.load(f)
+        gate = config.get("gate") or []
         steps = [[str(a) for a in step] for step in gate if step]
+        limit = config.get("gate_step_timeout_seconds")
+        if isinstance(limit, int) and not isinstance(limit, bool) and 30 <= limit <= 1700:
+            STEP_LIMIT = limit
     except (OSError, ValueError, TypeError, AttributeError) as e:
         say("== gate FAILED (exit 1): .public-builder/config.json could not be read: %s" % e)
         return 1
@@ -164,6 +192,15 @@ def main():
     # Node's default heap on a macOS runner (7 GB) is about 2 GB, too little for a large app's type check.
     if "max-old-space-size" not in os.environ.get("NODE_OPTIONS", ""):
         os.environ["NODE_OPTIONS"] = (os.environ.get("NODE_OPTIONS", "") + " --max-old-space-size=4096").strip()
+    # Every submodule first, whatever the steps are: an app's tsconfig or lint config often extends a file inside one
+    # (house-app/materialbase), and a first step the gate does not see as a package step (bash -c ..., before the
+    # second step's install of every folder) would otherwise run without it. A failure is said and the steps still run:
+    # one that needs the folder then fails on its own, by name.
+    if exists(ROOT, ".gitmodules"):
+        say("== gate setup: git submodule update --init --recursive")
+        code = run(["git", "submodule", "update", "--init", "--recursive"])
+        if code:
+            say("!! gate setup: submodules exit %d, carrying on" % code)
     for i, step in enumerate(steps):
         prepare(step)
         if i == 1:
