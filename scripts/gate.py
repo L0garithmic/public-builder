@@ -161,6 +161,9 @@ def main():
     if not steps:
         say("== gate: none in .public-builder/config.json")
         return 0
+    # Node's default heap on a macOS runner (7 GB) is about 2 GB, too little for a large app's type check.
+    if "max-old-space-size" not in os.environ.get("NODE_OPTIONS", ""):
+        os.environ["NODE_OPTIONS"] = (os.environ.get("NODE_OPTIONS", "") + " --max-old-space-size=4096").strip()
     for i, step in enumerate(steps):
         prepare(step)
         if i == 1:
