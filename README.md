@@ -25,6 +25,10 @@ with exit 5 without printing it; the pairs are in the private log's header. They
 that differ only in `inputs` do not replace each other, and not in the run title.
 
 Opt-in options (a run that asks for none behaves exactly as above):
+* `gate` on (MicroCI's `ci_run` always sends it): before the recipe, `scripts/gate.py` runs the private repository's
+  `.public-builder/config.json` `gate` commands in a throwaway copy of the checkout, first installing the packages of a
+  package-manager step's folder (its submodules too, by its lockfile), and Bun or Go when the runner lacks it; 1800 s at
+  most. A failure skips the recipe, the line says `phase=gate` and the sealed log says `== gate FAILED (exit N): <command>`.
 * `secrets` on: the project's secret `PB_<ALIAS>_SECRETS` (base64 of a `.tar.gz` of one folder, at most 48 KB; set it
   with MicroCI's `ci_secrets`) is unpacked into a mode-700 folder and the recipe gets `PB_SECRETS=<folder>`, plus each
   `KEY=VALUE` line of the folder's optional `env` file as an environment variable (KEY is `[A-Z][A-Z0-9_]{0,63}` and

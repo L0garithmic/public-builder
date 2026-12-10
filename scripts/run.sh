@@ -2,7 +2,7 @@
 # One build of a private commit. Every byte of output goes to a file that is sealed to the owner's key and stored in
 # private S3; the public log gets one line: PASS|FAIL exit=N log=stored|NOT-stored [ship=<stage>] t=<seconds>.
 #
-# Inputs:  $GITHUB_EVENT_PATH (project, ref, os, release, mode, inputs, secrets, debug_minutes, green); PB_SOURCES; PB_SECRETS_BUNDLE (a
+# Inputs:  $GITHUB_EVENT_PATH (project, ref, os, release, mode, inputs, secrets, debug_minutes, green, gate); PB_SOURCES; PB_SECRETS_BUNDLE (a
 #          secrets run only); PB_AWS_ROLE_ARN, PB_S3_BUCKET, PB_S3_REGION; PB_APP_ID, PB_APP_KEY (the reader app).
 # Sources: PB_SOURCES holds one line per private repo the build needs, <owner>/<repo>, the FIRST being the one to build,
 #          all read through the builder's GitHub App (a line that still carries a deploy key is refused: exit 2).
@@ -11,6 +11,9 @@
 #          to contents:read; it lasts an hour and is revoked when the recipe ends. The key is in a file only while the
 #          JWT is signed. Git sends the token as an Authorization header for those repos only (http.<url>.extraHeader),
 #          and their ssh URLs are rewritten to https, so https/ssh URLs (Cargo, npm, submodules) resolve through it.
+# Gate:    a dispatch with gate=true runs the private repo's .public-builder/config.json "gate" commands first
+#          (scripts/gate.py, in a throwaway copy of the checkout, 1800 s at most); a failure skips the recipe and the
+#          public line adds phase=gate.
 # Recipe:  the private repo's .public-builder/<macos|linux|windows>.sh, run from the checkout root with $PB_OUT
 #          (shippable outputs) and $PB_WORK (scratch), and PB_RELEASE=1 when the dispatch asked for a release build
 #          (the recipe then builds what ships, at its shipping profile), and PB_MODE=<mode> when the dispatch named
@@ -66,6 +69,7 @@ read -r PROJECT REF OS_IN RELEASE MODE SECRETS DEBUG_MIN < <(py -c 'import json,
 # or when it holds a newline (read would cut it); the rules are checked below.
 NAMED=$(py -c 'import json,sys;v=json.load(open(sys.argv[1]))["inputs"].get("inputs");v="" if v is None else v;print("!" if not isinstance(v,str) or "\n" in v or "\r" in v else (v if v else "."))' "$GITHUB_EVENT_PATH")
 GREEN=$(py -c 'import json,sys;print("yes" if str(json.load(open(sys.argv[1]))["inputs"].get("green","")).lower()=="true" else "no")' "$GITHUB_EVENT_PATH")
+GATE=$(py -c 'import json,sys;print("yes" if str(json.load(open(sys.argv[1]))["inputs"].get("gate","")).lower()=="true" else "no")' "$GITHUB_EVENT_PATH")
 [ "$NAMED" = . ] && NAMED=""
 RUN_KEY="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
 echo "== public-builder: project=$PROJECT ref=$REF os=$OS_IN release=$RELEASE mode=${MODE:--} secrets=$SECRETS debug_minutes=$DEBUG_MIN run=$RUN_KEY"
@@ -331,6 +335,56 @@ mark cache-creds
 
 TIMED_OUT=
 
+# limited <seconds> <dir> <command...>: run it in <dir> under a time limit that works the same on every runner OS (Linux,
+# macOS, Windows x64 and ARM; perl's alarm does not on Windows, where a blocked recipe ran until GitHub cancelled the job
+# at 150 minutes and left no log). The command runs in the background and this shell watches the clock; when the limit
+# passes its whole process tree is ended, CODE is 124 and TIMED_OUT the limit; everything below (the sealed log and
+# outputs, the public line) still runs.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) RWIN=1 ;; *) RWIN= ;; esac
+limited() {
+  local limit=$1 dir=$2 start=$SECONDS pid wp out=
+  shift 2
+  [ -n "$RWIN" ] || set -m          # unix: the command leads its own process group, so one kill reaches its tree
+  ( cd "$dir" && exec "$@" ) </dev/null &
+  pid=$!
+  [ -n "$RWIN" ] || set +m
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ $((SECONDS - start)) -ge "$limit" ]; then
+      out=$limit; echo "== TIMED OUT after ${limit}s: ending its process tree"
+      if [ -n "$RWIN" ]; then
+        wp=$(cat "/proc/$pid/winpid" 2>/dev/null)
+        [ -z "$wp" ] || taskkill //F //T //PID "$wp" 2>&1
+        kill -9 "$pid" 2>/dev/null
+      else
+        kill -TERM -- "-$pid" 2>/dev/null; sleep 3; kill -KILL -- "-$pid" 2>/dev/null; kill -9 "$pid" 2>/dev/null
+      fi
+      break
+    fi
+    sleep 1
+  done
+  wait "$pid" 2>/dev/null; CODE=$?
+  [ -z "$out" ] || { CODE=124; TIMED_OUT=$out; }
+}
+
+# --- gate (gate=true) --------------------------------------------------------------------------------------------
+# The project's own compile-and-lint commands, before the recipe, in a copy of the checkout (the recipe's tree stays
+# untouched). It gets neither the secrets bundle nor the cache key.
+GATE_FAILED=; GATE_S=0
+if [ "$CODE" = 0 ] && [ "$GATE" = yes ]; then
+  echo "== gate"
+  PBASH=; [ -z "$RWIN" ] || PBASH="$(cygpath -w "$(command -v bash)")"
+  gstart=$SECONDS
+  if cp -a "$SRC" "$WORK/gate"; then
+    limited 1800 "$WORK/gate" env "${SCRUB[@]}" "${LIB_ENV[0]}" ${PBASH:+PB_BASH="$PBASH"} "$PY" "$HERE/scripts/gate.py" "$WORK/gate"
+  else
+    CODE=1
+  fi
+  GATE_S=$((SECONDS - gstart))
+  rm -rf "$WORK/gate"
+  [ "$CODE" = 0 ] || { GATE_FAILED=1; echo "== gate exit $CODE: the recipe was not run"; }
+  mark gate
+fi
+
 if [ "$CODE" = 0 ]; then
   if [ ! -f "$SRC/$RECIPE" ]; then
     fail "no $RECIPE in the source" 4
@@ -340,13 +394,9 @@ if [ "$CODE" = 0 ]; then
   else
     echo "== recipe $RECIPE${RELEASE_ENV[@]+ (${RELEASE_ENV[*]})}"
     # The recipe never sees the sources list, the app's key, the store's names or the OIDC request token; it gets only the
-    # cache-scoped credentials above.
-    # The recipe's time limit works the same on every runner OS (Linux, macOS, Windows x64 and ARM; perl's alarm does not
-    # on Windows, where a blocked recipe ran until GitHub cancelled the job at 150 minutes and left no log). The recipe
-    # runs in the background and this shell watches the clock; when the limit passes the recipe's whole process tree is
-    # ended, the exit code is 124, and everything below (the sealed log and outputs, the public line) still runs. The
-    # limit is 7800 s, or the project's .public-builder/config.json "recipe_timeout_seconds": a number, or an object
-    # keyed by mode ("" for the default build); never over 7800 and never under 10.
+    # cache-scoped credentials above. Its time limit is 7800 s, or the project's .public-builder/config.json
+    # "recipe_timeout_seconds": a number, or an object keyed by mode ("" for the default build); never over 7800 and
+    # never under 10, and a long gate leaves it less (the job itself ends at 150 minutes).
     RLIMIT=$(py -c 'import json,sys
 d=7800
 try:
@@ -356,31 +406,11 @@ try:
 except Exception: v=d
 print(min(d,max(10,v)))' "$SRC/.public-builder/config.json" "$MODE" 2>/dev/null)
     [[ "$RLIMIT" =~ ^[0-9]+$ ]] || RLIMIT=7800
-    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) RWIN=1 ;; *) RWIN= ;; esac
-    [ -n "$RWIN" ] || set -m          # unix: the recipe leads its own process group, so one kill reaches its tree
-    ( cd "$SRC" && exec env "${SCRUB[@]}" \
+    [ "$RLIMIT" -le $((8100 - GATE_S)) ] || RLIMIT=$((8100 - GATE_S))
+    limited "$RLIMIT" "$SRC" env "${SCRUB[@]}" \
         ${CACHE_ENV[@]+"${CACHE_ENV[@]}"} ${RELEASE_ENV[@]+"${RELEASE_ENV[@]}"} "${LIB_ENV[@]}" \
         ${SECRET_ENV[@]+"${SECRET_ENV[@]}"} \
-        bash "$RECIPE" ) </dev/null &
-    RPID=$!
-    [ -n "$RWIN" ] || set +m
-    TIMED_OUT=; RSTART=$SECONDS
-    while kill -0 "$RPID" 2>/dev/null; do
-      if [ $((SECONDS - RSTART)) -ge "$RLIMIT" ]; then
-        TIMED_OUT=1; echo "== recipe TIMED OUT after ${RLIMIT}s: ending its process tree"
-        if [ -n "$RWIN" ]; then
-          WP=$(cat "/proc/$RPID/winpid" 2>/dev/null)
-          [ -z "$WP" ] || taskkill //F //T //PID "$WP" 2>&1
-          kill -9 "$RPID" 2>/dev/null
-        else
-          kill -TERM -- "-$RPID" 2>/dev/null; sleep 3; kill -KILL -- "-$RPID" 2>/dev/null; kill -9 "$RPID" 2>/dev/null
-        fi
-        break
-      fi
-      sleep 1
-    done
-    wait "$RPID" 2>/dev/null; CODE=$?
-    [ -z "$TIMED_OUT" ] || CODE=124
+        bash "$RECIPE"
     echo "== recipe exit $CODE"
   fi
 fi
@@ -540,6 +570,6 @@ rm -rf "$WORK"
 if [ "$CODE" = 0 ] && [ "$SHIPPED" = ok ]; then RESULT=PASS; else RESULT=FAIL; fi
 [ "$SHIPPED" = ok ] || [ "$CODE" != 0 ] || CODE=70
 if [ "$SHIPPED" = ok ]; then STORE=stored; else STORE="NOT-stored ship=$SHIP_ERR"; fi
-say "$RESULT exit=$CODE${TIMED_OUT:+ timeout=${RLIMIT}s} log=$STORE t=${T}s"
+say "$RESULT exit=$CODE${TIMED_OUT:+ timeout=${TIMED_OUT}s}${GATE_FAILED:+ phase=gate} log=$STORE t=${T}s"
 [ "$GREEN" = yes ] && exit 0   # green=true: the line above is the result; see the trap
 exit "$CODE"

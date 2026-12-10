@@ -54,6 +54,11 @@ on:
         required: false
         type: number
         default: 0
+      gate:
+        description: "Run the private repo's .public-builder/config.json gate commands before the recipe; a failure skips the recipe (the line says phase=gate)"
+        required: false
+        type: boolean
+        default: false
       green:
         description: "End the job green once the result line is said, PASS or FAIL (the line is the result), so a failed build does not email the dispatching account"
         required: false
