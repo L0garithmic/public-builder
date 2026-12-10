@@ -2,7 +2,7 @@
 # One build of a private commit. Every byte of output goes to a file that is sealed to the owner's key and stored in
 # private S3; the public log gets one line: PASS|FAIL exit=N log=stored|NOT-stored [ship=<stage>] t=<seconds>.
 #
-# Inputs:  $GITHUB_EVENT_PATH (project, ref, os, release, mode, inputs, secrets, debug_minutes); PB_SOURCES; PB_SECRETS_BUNDLE (a
+# Inputs:  $GITHUB_EVENT_PATH (project, ref, os, release, mode, inputs, secrets, debug_minutes, green); PB_SOURCES; PB_SECRETS_BUNDLE (a
 #          secrets run only); PB_AWS_ROLE_ARN, PB_S3_BUCKET, PB_S3_REGION; PB_APP_ID, PB_APP_KEY (the reader app).
 # Sources: PB_SOURCES holds one line per private repo the build needs, <owner>/<repo>, the FIRST being the one to build,
 #          all read through the builder's GitHub App (a line that still carries a deploy key is refused: exit 2).
@@ -42,7 +42,10 @@ set -uo pipefail
 
 # The ONLY path to the public log; also an annotation (no content either), which outlives the scrubbed log.
 say() { printf '%s\n::notice title=result::%s\n' "$*" "$*" >&3; SAID=1; }
-trap 'rc=$?; type cleanup_secrets >/dev/null 2>&1 && cleanup_secrets; [ -n "${SAID:-}" ] || say "FAIL exit=$rc log=NOT-stored ship=wrapper-aborted"' EXIT
+# A run dispatched with green=true ends green once the line is said, PASS or FAIL: the line is the result (MicroCI reads
+# it), and a red job makes GitHub email and notify the dispatching account at every failed build (Michael, 2026-12-10).
+# A run without it ends red on a failure, as before.
+trap 'rc=$?; type cleanup_secrets >/dev/null 2>&1 && cleanup_secrets; [ -n "${SAID:-}" ] || say "FAIL exit=$rc log=NOT-stored ship=wrapper-aborted"; [ -z "${SAID:-}" ] || [ "${GREEN:-no}" != yes ] || exit 0' EXIT
 
 now() { perl -MTime::HiRes=time -e 'printf "%.2f", time'; }
 T0=$(now); TL=$T0
@@ -62,6 +65,7 @@ read -r PROJECT REF OS_IN RELEASE MODE SECRETS DEBUG_MIN < <(py -c 'import json,
 # inputs: a string, read in its own call so no value can shift the fields above. "." when empty, "!" when not a string
 # or when it holds a newline (read would cut it); the rules are checked below.
 NAMED=$(py -c 'import json,sys;v=json.load(open(sys.argv[1]))["inputs"].get("inputs");v="" if v is None else v;print("!" if not isinstance(v,str) or "\n" in v or "\r" in v else (v if v else "."))' "$GITHUB_EVENT_PATH")
+GREEN=$(py -c 'import json,sys;print("yes" if str(json.load(open(sys.argv[1]))["inputs"].get("green","")).lower()=="true" else "no")' "$GITHUB_EVENT_PATH")
 [ "$NAMED" = . ] && NAMED=""
 RUN_KEY="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
 echo "== public-builder: project=$PROJECT ref=$REF os=$OS_IN release=$RELEASE mode=${MODE:--} secrets=$SECRETS debug_minutes=$DEBUG_MIN run=$RUN_KEY"
@@ -537,4 +541,5 @@ if [ "$CODE" = 0 ] && [ "$SHIPPED" = ok ]; then RESULT=PASS; else RESULT=FAIL; f
 [ "$SHIPPED" = ok ] || [ "$CODE" != 0 ] || CODE=70
 if [ "$SHIPPED" = ok ]; then STORE=stored; else STORE="NOT-stored ship=$SHIP_ERR"; fi
 say "$RESULT exit=$CODE${TIMED_OUT:+ timeout=${RLIMIT}s} log=$STORE t=${T}s"
+[ "$GREEN" = yes ] && exit 0   # green=true: the line above is the result; see the trap
 exit "$CODE"
