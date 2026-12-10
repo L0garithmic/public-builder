@@ -2,7 +2,9 @@
 # The project's gate (.public-builder/config.json "gate": a list of argv lists, usually compile and lint), run on the
 # runner before the recipe when the dispatch asked for it (input gate=true; MicroCI's ci_run). run.sh calls this with a
 # throwaway copy of the checkout, so nothing the gate installs or writes reaches the recipe's tree. A fresh runner has
-# no packages, so each step's folder gets them first. Exit 0: every step passed (or there is no gate).
+# no packages, so they are installed first: a package-manager step's folder before it, and from the second step on every
+# package folder of the repository, as the owner's checkout has them (a plain `node script` loads them too). The first
+# step goes before that, since in many repositories it fetches shared files. Exit 0: every step passed (or no gate).
 import json
 import os
 import platform
@@ -95,22 +97,38 @@ def submodules(folder):
     return [p for p in paths if rel == "." or p == rel or p.startswith(rel + "/")]
 
 
-# The folder's packages, by its lockfile; a folder with no package.json of its own needs none.
-def install(folder):
+# The folder's packages, by its lockfile; a folder with no package.json of its own needs none. A failing install fails the
+# gate when a step names the folder (needed), and is only said when it was installed along with the rest.
+def install(folder, needed=True):
     folder = os.path.abspath(folder)
     if folder in installed or not exists(folder, "package.json"):
         return
     installed.add(folder)
     for sub in submodules(folder):
         must(["git", "submodule", "update", "--init", "--recursive", sub])
-        install(os.path.join(ROOT, sub))
+        install(os.path.join(ROOT, sub), needed)
     if exists(folder, "bun.lock") or exists(folder, "bun.lockb"):
         ensure_bun()
-        must(["bun", "install"], folder)
+        argv = ["bun", "install"]
     elif exists(folder, "package-lock.json"):
-        must(["npm", "ci", "--no-audit", "--no-fund"], folder)
+        argv = ["npm", "ci", "--no-audit", "--no-fund"]
     else:
-        must(["npm", "install", "--no-audit", "--no-fund"], folder)
+        argv = ["npm", "install", "--no-audit", "--no-fund"]
+    if needed:
+        must(argv, folder)
+        return
+    say("== gate setup (%s): %s" % (os.path.relpath(folder, ROOT), " ".join(argv)))
+    code = run(argv, folder)
+    if code:
+        say("!! gate setup: exit %d, carrying on" % code)
+
+
+# The root's and each top folder's packages, where there is a lockfile.
+def install_all():
+    for name in ["."] + sorted(os.listdir(ROOT)):
+        folder = os.path.join(ROOT, name)
+        if name != "node_modules" and any(exists(folder, lock) for lock in ("package-lock.json", "bun.lock", "bun.lockb")):
+            install(folder, False)
 
 
 # What a step needs before it runs: a package manager's step gets its folder's packages (--prefix, --cwd or the root).
@@ -143,8 +161,10 @@ def main():
     if not steps:
         say("== gate: none in .public-builder/config.json")
         return 0
-    for step in steps:
+    for i, step in enumerate(steps):
         prepare(step)
+        if i == 1:
+            install_all()
         line = " ".join(step)
         say("== gate: " + line)
         code = run(step)

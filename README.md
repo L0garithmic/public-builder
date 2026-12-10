@@ -26,7 +26,7 @@ that differ only in `inputs` do not replace each other, and not in the run title
 
 Opt-in options (a run that asks for none behaves exactly as above):
 * `gate` on (MicroCI's `ci_run` always sends it): before the recipe, `scripts/gate.py` runs the private repository's
-  `.public-builder/config.json` `gate` commands in a throwaway copy of the checkout, first installing the packages of a
+  `.public-builder/config.json` `gate` commands in a throwaway copy of the checkout, installing every package folder from the second step on, and a
   package-manager step's folder (its submodules too, by its lockfile), and Bun or Go when the runner lacks it; 1800 s at
   most. A failure skips the recipe, the line says `phase=gate` and the sealed log says `== gate FAILED (exit N): <command>`.
 * `secrets` on: the project's secret `PB_<ALIAS>_SECRETS` (base64 of a `.tar.gz` of one folder, at most 48 KB; set it
