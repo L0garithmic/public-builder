@@ -16,7 +16,7 @@ import tarfile
 import urllib.request
 import zipfile
 
-BUN = "1.4.3"
+BUN = "1.5.0"
 # Each step's own limit (config "gate_step_timeout_seconds", 30 to 1700): a hung step fails fast and is named, instead of
 # eating the whole gate's 1800 s (a macOS type check sat 30 min three times, MailBuddy 2026-12-10).
 STEP_LIMIT = 600
