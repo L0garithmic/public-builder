@@ -487,7 +487,7 @@ debug_note() {  # debug_note <text>: seal it as debug.pbenc and upload that file
 
 np() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 debug_session() {  # debug_session <minutes>
-  local exe="" mins="$1" keys="$HERE/keys/debug-authorized_keys" asset="" sha="" d line n=0 ok=0 bad="" got json cmd wp end_at until_s nl=$'\n'
+  local exe="" mins="$1" keys="$HERE/keys/debug-authorized_keys" asset="" sha="" d line n=0 ok=0 bad="" got json cmd wp end_at until_s nl=$'\n' quiet=()
   case "$FAMILY/$(uname -m)" in
     macos/arm64)   asset=upterm_darwin_arm64; sha=47076b7012ec914d403e6c8d91de80732ac8d6dba5e8d62439f1bfcce5f15c86 ;;
     macos/x86_64)  asset=upterm_darwin_amd64; sha=fc4b80d3f57b42b4addf5c4b182ea16334d6e1196e988b9ea0ff69a123709b17 ;;
@@ -524,10 +524,17 @@ debug_session() {  # debug_session <minutes>
 
   # The relay's host key is pinned (the key upterm publishes for uptermd.upterm.dev, in the pinned release's README).
   echo '@cert-authority uptermd.upterm.dev ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICiecex8Dq718eSe1CCLgLvDmI7AagvCtax7brPFWkh4' >"$d/known_hosts"
+  # On macOS upterm shows a desktop notification for each guest and waits for it: terminal-notifier when there is one,
+  # else osascript, which never returned on a runner just out of four browsers (web-live), and every later guest's
+  # command then hung with its input unread (2026-12-22). A terminal-notifier that does nothing goes first on its PATH.
+  if [ "$FAMILY" = macos ]; then
+    mkdir -p "$d/quiet" && printf '#!/bin/sh\nexit 0\n' >"$d/quiet/terminal-notifier" && chmod +x "$d/quiet/terminal-notifier"
+    quiet=(PATH="$d/quiet:$PATH")
+  fi
   # The shell starts in the checkout with the recipe's environment (and none of the builder's own secrets).
   json=$( { cd "$SRC" 2>/dev/null || cd "$WORK"; } && env "${SCRUB[@]}" \
       ${CACHE_ENV[@]+"${CACHE_ENV[@]}"} ${RELEASE_ENV[@]+"${RELEASE_ENV[@]}"} "${LIB_ENV[@]}" ${SECRET_ENV[@]+"${SECRET_ENV[@]}"} \
-      "$d/upterm$exe" host --detach --accept --known-hosts "$(np "$d/known_hosts")" --full-access --name pb-debug \
+      ${quiet[@]+"${quiet[@]}"} "$d/upterm$exe" host --detach --accept --known-hosts "$(np "$d/known_hosts")" --full-access --name pb-debug \
         --authorized-keys "$(np "$keys")" -o json -- bash -l </dev/null 2>"$WORK/upterm.err" )
   cmd=$(printf '%s' "$json" | py -c '
 import json,sys
