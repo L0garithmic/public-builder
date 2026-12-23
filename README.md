@@ -3,7 +3,8 @@
 Builds the owners' private projects on GitHub's hosted runners (macOS, Linux, Windows, x64 and ARM). Source never
 lives here and no build output reaches these logs: each run prints one line (`PASS|FAIL exit=N log=stored t=Ns`), the
 full log and any outputs are sealed to the owners' key and stored privately, and `scrub-logs` then deletes the run's
-log. Runs are dispatched by allowed owners only (`vars.PB_ALLOWED_ACTORS`); there are no PR triggers, artifacts or
+log. A log that could not be stored, after 5 tries over about 2 minutes, reads `log=NOT-stored ship=<stage>[:<code>]`, the
+code being only AWS's error code or a fixed word (`ship=put:SlowDown`, `ship=put:network`). Runs are dispatched by allowed owners only (`vars.PB_ALLOWED_ACTORS`); there are no PR triggers, artifacts or
 caches. The log store is reached through GitHub OIDC with a role that can only write; there is no stored key for it.
 The private sources are read through the owners' read-only GitHub App (`vars.PB_APP_ID`, `secrets.PB_APP_KEY`): the
 project's `PB_<ALIAS>_SOURCES` lists its repositories (`owner/repo` a line, the one to build first) and each run mints a

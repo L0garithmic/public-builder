@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One build of a private commit. Every byte of output goes to a file that is sealed to the owner's key and stored in
-# private S3; the public log gets one line: PASS|FAIL exit=N log=stored|NOT-stored [ship=<stage>] t=<seconds>.
+# private S3; the public log gets one line: PASS|FAIL exit=N log=stored|NOT-stored [ship=<stage>[:<error code>]] t=<seconds>.
 #
 # Inputs:  $GITHUB_EVENT_PATH (project, ref, os, release, mode, inputs, secrets, debug_minutes, green, gate); PB_SOURCES; PB_SECRETS_BUNDLE (a
 #          secrets run only); PB_AWS_ROLE_ARN, PB_S3_BUCKET, PB_S3_REGION; PB_APP_ID, PB_APP_KEY (the reader app).
@@ -446,14 +446,44 @@ seal() {  # seal <plain file> <out .pbenc>
   rm -rf "$d"
 }
 
-ship() {  # one recursive upload of the sealed files, tried 3 times (one S3 error lost run 47984726064's log, 2026-12-08)
-  sts "pb-$RUN_KEY" 900 || { SHIP_ERR=$STS_ERR; return 1; }
-  SHIP_ERR=put
-  local try
-  for try in 1 2 3; do
-    AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_SESSION_TOKEN="$ST" \
-      aws s3 cp --recursive --only-show-errors --region "$PB_S3_REGION" "$WORK/ship" "s3://$PB_S3_BUCKET/$PREFIX/" && return 0
-    [ "$try" = 3 ] || sleep $((try * 10))
+# aws_code <the aws CLI's output>: the one word of it that may go on the public line. The error code AWS answered (SlowDown,
+# ExpiredToken), letters only, or a fixed word: network, noaws (no CLI), other. Never the text itself: it names the bucket,
+# the key and the endpoint. The CLI has two transfer clients and picks one itself: the classic one writes "(SlowDown) when
+# calling", the CRT one AWS_ERROR_S3_SLOW_DOWN, which is turned into the same SlowDown.
+aws_code() {
+  local LC_ALL=C re='An error occurred \(([A-Za-z]+)\) when calling'
+  if [[ "$1" =~ $re ]] && [ "${#BASH_REMATCH[1]}" -le 40 ]; then echo "${BASH_REMATCH[1]}"; return; fi
+  re='AWS_ERROR_S3_([A-Z_]+)'
+  if [[ "$1" =~ $re ]] && [ "${#BASH_REMATCH[1]}" -le 40 ]; then
+    printf '%s\n' "${BASH_REMATCH[1]}" | perl -pe 's/_*([A-Z]+)_*/\u\L$1/g'; return
+  fi
+  case "$1" in
+    *"command not found"*) echo noaws ;;
+    *"onnect to the endpoint"*|*"onnect timeout"*|*"ead timeout"*|*"onnection was closed"*|*"onnection reset"*|*"onnection broken"*|*"onnection aborted"*|*"SSL validation failed"*|*"HTTP Client raised"*|*AWS_IO_*|*AWS_ERROR_HTTP_*) echo network ;;
+    *) echo other ;;
+  esac
+}
+
+# One recursive upload of the sealed files, tried 5 times with 120 s of waiting in all, each try with new credentials (one
+# S3 error lost run 47984726064's log, 2026-12-08; three tries over 30 s on the same credentials lost run 51178998550's,
+# 2026-12-22). Stored means the CLI said "upload:" for every file: its classic client exits 0, silently, when the connection
+# drops (aws-cli 2.42.5, seen 2026-12-22). A failure leaves SHIP_ERR as the last try's: oidc, assume[:<code>], put:<code>, or
+# put:unconfirmed for that silent exit.
+ship() {
+  local wait out rc files re='^[a-z]+(:[A-Za-z]+)?$'
+  files=$(ls "$WORK/ship" | wc -l)
+  for wait in 10 20 30 60 0; do
+    if sts "pb-$RUN_KEY" 900; then
+      out=$(AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_SESSION_TOKEN="$ST" \
+        aws s3 cp --recursive --no-progress --region "$PB_S3_REGION" "$WORK/ship" "s3://$PB_S3_BUCKET/$PREFIX/" 2>&1); rc=$?
+      if [ "$rc" != 0 ]; then SHIP_ERR="put:$(aws_code "$out")"
+      elif [ "$(grep -c '^upload: ' <<<"$out")" -eq "$files" ]; then return 0
+      else SHIP_ERR=put:unconfirmed; fi
+    else
+      SHIP_ERR=$STS_ERR
+      [[ "$SHIP_ERR" =~ $re ]] || SHIP_ERR=assume:other
+    fi
+    sleep "$wait"
   done
   return 1
 }
